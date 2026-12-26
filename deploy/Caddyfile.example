@@ -1,0 +1,25 @@
+# Replace chat.example.com consistently. Provide a certificate and its private key.
+{
+    auto_https disable_redirects
+}
+
+https://chat.example.com:8443 {
+    bind 127.0.0.1
+    tls /absolute/path/to/fullchain.pem /absolute/path/to/privkey.pem
+    basic_auth {
+        {$WEB_USER} {$WEB_PASSWORD_HASH}
+    }
+    @foreign {
+        method POST
+        not header Origin https://chat.example.com
+    }
+    route {
+        respond @foreign 403
+        reverse_proxy 127.0.0.1:8890 {
+            header_up -Authorization
+            header_up -Cookie
+            header_up Host 127.0.0.1:8890
+            header_up Origin http://127.0.0.1:8890
+        }
+    }
+}

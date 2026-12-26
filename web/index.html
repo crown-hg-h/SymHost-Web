@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content"
+    />
+    <title>AI 工作台 · SymHost</title>
+    <link rel="stylesheet" href="chat.css" />
+    <script defer src="marked.js"></script>
+    <script defer src="format.js"></script>
+    <script defer src="chat.js"></script>
+  </head>
+  <body>
+    <svg class="symbols" aria-hidden="true">
+      <defs>
+        <symbol id="i-moon" viewBox="0 0 24 24">
+          <path d="M21 13a9 9 0 1 1-10-10 8 8 0 0 0 10 10Z" />
+        </symbol>
+        <symbol id="i-sun" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="4" />
+          <path
+            d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"
+          />
+        </symbol>
+        <symbol id="i-new" viewBox="0 0 24 24">
+          <path
+            d="M13 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-7m-11 4 1-4L19 2l3 3-9 9-4 1Z"
+          />
+        </symbol>
+        <symbol id="i-back" viewBox="0 0 24 24">
+          <path d="m15 5-7 7 7 7" />
+        </symbol>
+        <symbol id="i-search" viewBox="0 0 24 24">
+          <circle cx="10" cy="10" r="7" />
+          <path d="m15.5 15.5 6 6" />
+        </symbol>
+        <symbol id="i-up" viewBox="0 0 24 24">
+          <path d="M12 20V4M5 11l7-7 7 7" />
+        </symbol>
+        <symbol id="i-stop" viewBox="0 0 24 24">
+          <rect
+            x="6"
+            y="6"
+            width="12"
+            height="12"
+            rx="2"
+            fill="currentColor"
+            stroke="none"
+          />
+        </symbol>
+        <symbol id="i-down" viewBox="0 0 24 24">
+          <path d="M12 4v16m-7-7 7 7 7-7" />
+        </symbol>
+        <symbol id="i-home" viewBox="0 0 24 24">
+          <path d="m3 10 9-8 9 8v10H3zM9 20v-7h6v7" />
+        </symbol>
+      </defs>
+    </svg>
+    <aside>
+      <div class="bar">
+        <button class="circle" id="theme" aria-label="切换深浅色">
+          <svg><use href="#i-moon" /></svg>
+        </button>
+        <button
+          class="circle"
+          id="create"
+          aria-label="新建对话"
+          title="新建对话"
+        >
+          <svg><use href="#i-new" /></svg>
+        </button>
+      </div>
+      <h1>工作台</h1>
+      <div id="tools" role="group" aria-label="按工具筛选">
+        <button data-tool="" aria-pressed="true">全部</button
+        ><button data-tool="codex">Codex</button
+        ><button data-tool="claude">Claude</button
+        ><button data-tool="agy">反重力</button>
+      </div>
+      <label class="project"
+        ><span>项目</span
+        ><select id="filter" aria-label="按项目筛选">
+          <option value="">全部项目</option>
+        </select></label
+      >
+      <label class="search"
+        ><svg><use href="#i-search" /></svg
+        ><input
+          type="search"
+          id="search"
+          placeholder="搜索会话或项目"
+          aria-label="搜索会话"
+      /></label>
+      <nav id="threads" aria-label="会话列表"></nav>
+      <footer>
+        <a href="/chat/"
+          ><svg><use href="#i-home" /></svg>工作台</a
+        ><span id="online">正在连接…</span>
+      </footer>
+    </aside>
+    <main>
+      <header>
+        <button class="circle" id="back" aria-label="返回会话列表">
+          <svg><use href="#i-back" /></svg>
+        </button>
+        <div class="heading">
+          <h2 id="title">新对话</h2>
+          <span id="state">Codex</span>
+        </div>
+        <button
+          class="circle"
+          id="latest"
+          aria-label="滚动到最新消息"
+          title="最新消息"
+        >
+          <svg><use href="#i-down" /></svg>
+        </button>
+      </header>
+      <div id="setup" hidden>
+        <label
+          >工具<select id="provider">
+            <option value="codex">Codex</option>
+            <option value="claude">Claude Code</option>
+            <option value="agy">Antigravity（反重力）</option>
+          </select></label
+        >
+        <label>项目<select id="project"></select></label>
+      </div>
+      <div id="scope">
+        <span id="path"></span
+        ><select id="shareMode" aria-label="Codex 发送方式" hidden>
+          <option value="original">原会话</option>
+          <option value="fork">新分支</option></select
+        ><button id="same">在此项目新建</button>
+      </div>
+      <section id="messages" tabindex="0" aria-label="聊天记录">
+        <div id="flow"></div>
+      </section>
+      <div class="bottom">
+        <div id="notice" role="status"></div>
+        <div id="photos" aria-label="待发送的图片" hidden></div>
+        <input
+          id="picker"
+          type="file"
+          hidden
+          accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
+          multiple
+        />
+        <form id="composer">
+          <button
+            type="button"
+            id="attach"
+            aria-label="添加图片"
+            title="添加图片（最多 4 张）"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 5v14M5 12h14" />
+            </svg></button
+          ><textarea
+            rows="1"
+            id="input"
+            maxlength="12000"
+            placeholder="给 Codex 发消息"
+            aria-label="消息"
+          ></textarea>
+          <button
+            type="submit"
+            id="send"
+            title="发送"
+            aria-label="发送"
+            disabled
+          >
+            <svg><use href="#i-up" /></svg>
+          </button>
+        </form>
+        <small id="hint"></small>
+      </div>
+    </main>
+    <dialog id="viewer" aria-label="查看图片">
+      <button id="closePhoto" aria-label="关闭大图" type="button">×</button
+      ><img id="fullPhoto" alt="图片预览" />
+    </dialog>
+  </body>
+</html>

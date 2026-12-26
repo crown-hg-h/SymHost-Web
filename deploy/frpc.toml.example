@@ -1,0 +1,15 @@
+# Forward TLS to an authenticated reverse proxy, never to the Python listener.
+serverAddr = "relay.example.com"
+serverPort = 7000
+auth.method = "token"
+auth.tokenSource.type = "file"
+auth.tokenSource.file.path = "/absolute/path/to/frp.token"
+transport.tls.enable = true
+
+[[proxies]]
+name = "symhost-web"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8443
+remotePort = 443
+transport.useEncryption = true
