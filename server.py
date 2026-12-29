@@ -1,17 +1,22 @@
-"""Loopback HTTP entry point for the SymHost chat UI."""
+"""Loopback HTTP entry point for we are family."""
 
 import argparse
 import os
+import shutil
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import bridge
+import rooms
 
 WEB = Path(__file__).resolve().parent / "web"
 ASSETS = {
     "index.html": "text/html",
     "chat.css": "text/css",
+    "i18n.js": "application/javascript",
+    "settings.js": "application/javascript",
+    "sidebar.js": "application/javascript",
     "chat.js": "application/javascript",
     "marked.js": "application/javascript",
     "format.js": "application/javascript",
@@ -32,7 +37,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data:; object-src 'none'; "
+            "default-src 'self'; img-src 'self' data: blob:; object-src 'none'; "
             "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
         )
         super().end_headers()
@@ -44,6 +49,21 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_file(self, path, mime):
+        with path.open("rb") as source:
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header(
+                "Content-Disposition",
+                "attachment; filename*=UTF-8''" + quote(path.name),
+            )
+            self.send_header("Content-Length", str(os.fstat(source.fileno()).st_size))
+            self.end_headers()
+            try:
+                shutil.copyfileobj(source, self.wfile)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
     def do_GET(self):
         path = urlsplit(self.path).path
         if path in ("/", "/chat"):
@@ -51,7 +71,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", "/chat/")
             self.end_headers()
             return
-        if path == API + "state":
+        if path in (API + "state", API + "models", API + "quota"):
             return bridge.handle(self, False)
         if path.startswith("/chat/"):
             name = path[6:] or "index.html"
@@ -62,7 +82,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
-        if urlsplit(self.path).path not in (API + "send", API + "stop"):
+        if urlsplit(self.path).path not in (
+            API + "send",
+            API + "stop",
+            API + "group",
+            API + "approve",
+        ):
             return self.send_error(404)
         if (
             self.headers.get("Transfer-Encoding")
@@ -80,8 +105,12 @@ def main():
         parser.error("port must be in 1..65535")
     os.umask(0o077)
     bridge.chatdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    rooms.upgrade()
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-        print(f"SymHost Web  http://127.0.0.1:{server.server_port}/chat/", flush=True)
+        print(
+            f"伐木累 · we are family  http://127.0.0.1:{server.server_port}/chat/",
+            flush=True,
+        )
         try:
             server.serve_forever()
         except KeyboardInterrupt:

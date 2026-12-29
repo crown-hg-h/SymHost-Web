@@ -6,6 +6,8 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
+import progress
+
 
 def titles():
     out = {}
@@ -139,13 +141,74 @@ def split_voice(role, text):
             yield role, raw
 
 
-def messages(path, with_images=False):
+def desktop_step(run, obj):
+    """Keep public status updates and tool summaries separate from the answer."""
+    typ = obj.get("type")
+    steps = run["steps"]
+    if typ in ("task_complete", "turn_aborted", "task_aborted"):
+        if obj.get("duration_ms"):
+            run["seconds"] = round(obj["duration_ms"] / 1000)
+        for step in steps:
+            if step["state"] == "running":
+                step["state"] = "stopped" if typ != "task_complete" else "unknown"
+        run["finished"] = True
+        return
+    if typ in ("function_call_output", "custom_tool_call_output"):
+        for step in reversed(steps):
+            if step.get("call") == obj.get("call_id") and step["state"] == "running":
+                step["state"] = "done"
+                break
+        return
+    if typ not in ("function_call", "custom_tool_call"):
+        return
+    name = obj.get("name", "")
+    kind, detail = "tool", name
+    if name in ("exec_command", "shell_command"):
+        try:
+            args = json.loads(obj.get("arguments", "{}"))
+            kind, detail = "command", args.get("cmd") or args.get("command")
+        except (ValueError, AttributeError):
+            pass
+    elif name in ("exec", "apply_patch"):
+        # Never expose the orchestration script, patches, or command output.
+        code = obj.get("input") or ""
+        paths = re.findall(r"\*\*\* (?:Add|Update|Delete) File: ([^\n]+)", code)
+        if paths:
+            kind, detail = "edit", ", ".join(paths)
+        elif "tools.write_stdin(" in code:
+            detail = "等待命令完成"
+        elif "tools.exec_command(" in code or "eval(load(" in code:
+            kind, detail = "command", ""
+    steps.append(
+        dict(
+            kind=kind,
+            detail=progress.preview(detail),
+            state="running",
+            call=obj.get("call_id"),
+        )
+    )
+    del steps[:-120]
+
+
+def messages(path, with_images=False, with_progress=False):
+    run = None
     previous = None
     recent = []
     with path.open("rb") as f:
         for line in f:
-            if b"message" not in line[:512] and b'"role"' not in line[:128]:
-                continue
+            head = line[:512]
+            if b"message" not in head and b'"role"' not in head:
+                if not with_progress or not any(
+                    k in head
+                    for k in (
+                        b"function_call",
+                        b"custom_tool_call",
+                        b"task_complete",
+                        b"turn_aborted",
+                        b"task_aborted",
+                    )
+                ):
+                    continue
             try:
                 rec = json.loads(line)
             except (ValueError, UnicodeError):
@@ -156,6 +219,8 @@ def messages(path, with_images=False):
             obj = rec.get("payload")
             if not isinstance(obj, dict):
                 obj = {}
+            if run is not None and kind in ("response_item", "event_msg"):
+                desktop_step(run, obj)
             if kind == "response_item" and obj.get("type") == "message":
                 role = obj.get("role")
                 content = obj.get("content")
@@ -201,7 +266,27 @@ def messages(path, with_images=False):
                 if voice and key in recent[-8:]:
                     continue
                 recent = (recent + [key])[-8:]
-                if with_images:
+                if with_progress and actor == "user":
+                    run = {"steps": []}
+                if (
+                    run is not None
+                    and actor == "assistant"
+                    and obj.get("phase") == "commentary"
+                ):
+                    run["steps"].append(
+                        dict(kind="update", state="done", detail=raw[:1500])
+                    )
+                    del run["steps"][:-120]
+                    continue
+                if with_progress:
+                    yield (
+                        actor,
+                        ts,
+                        raw,
+                        photos if actor == "user" else [],
+                        run if actor == "user" else None,
+                    )
+                elif with_images:
                     yield actor, ts, raw, photos if actor == "user" else []
                 else:
                     yield actor, ts, raw

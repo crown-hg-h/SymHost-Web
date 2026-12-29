@@ -1,6 +1,7 @@
 "use strict";
 // Build an allowlisted DOM from Markdown tokens. Raw HTML stays literal.
-function format(target, source) {
+function format(target, source, files = {}) {
+  const previews = new Map();
   const tags = {
     paragraph: "p",
     blockquote: "blockquote",
@@ -24,18 +25,21 @@ function format(target, source) {
         }
         const wrap = el("div", "snippet"),
           bar = el("div", "codebar"),
-          button = el("button", "", "复制");
+          button = el("button", "", tr("复制"));
         button.type = "button";
         button.onclick = async () => {
           try {
             await navigator.clipboard.writeText(t.text);
-            button.textContent = "已复制";
+            button.textContent = tr("已复制");
           } catch {
-            button.textContent = "请手动复制";
+            button.textContent = tr("请手动复制");
           }
-          setTimeout(() => (button.textContent = "复制"), 1800);
+          setTimeout(() => (button.textContent = tr("复制")), 1800);
         };
-        bar.append(el("span", "", (t.lang || "代码").split(" ")[0]), button);
+        bar.append(
+          el("span", "", (t.lang || tr("代码")).split(" ")[0]),
+          button,
+        );
         const pre = el("pre");
         pre.append(c);
         wrap.append(bar, pre);
@@ -77,6 +81,52 @@ function format(target, source) {
         continue;
       }
       if (t.type === "link" || t.type === "image") {
+        let href = t.href;
+        try {
+          href = decodeURIComponent(href);
+        } catch {}
+        if (Object.hasOwn(files, href)) {
+          const file = files[href];
+          if (file.image) {
+            // Links and thumbnails in one reply share the same image request.
+            let preview = previews.get(href);
+            if (!preview) {
+              preview = projectFile(
+                href,
+                file,
+                t.type === "image" ? t.text : file.name,
+              );
+              previews.set(href, preview);
+            }
+            // Keep a list of figure links compact when the reply includes an inline figure.
+            if (
+              !preview.parentNode &&
+              (t.type === "image" ||
+                parent.tagName !== "LI" ||
+                !source.includes("!["))
+            ) {
+              parent.append(preview);
+              watchPhotos.observe(preview);
+            }
+            if (t.type === "image") continue;
+            const link = el("button", "projectImageLink");
+            link.type = "button";
+            link.title = file.name;
+            link.setAttribute("aria-controls", "imagePanel");
+            link.onclick = preview.onclick;
+            append(link, t.tokens, depth + 1);
+            if (link.firstChild?.nodeType === Node.TEXT_NODE)
+              link.firstChild.data = link.firstChild.data
+                .replace(/^下载/, "查看")
+                .replace(/^Download\b/i, "View");
+            parent.append(link);
+            continue;
+          }
+          const button = projectFile(href, file, t.text);
+          if (t.type === "link") append(button, t.tokens, depth + 1);
+          parent.append(button);
+          continue;
+        }
         let link = el("span");
         try {
           const url = new URL(t.href);
@@ -87,7 +137,7 @@ function format(target, source) {
             link.rel = "noreferrer noopener";
           }
         } catch {}
-        if (t.type === "image") link.textContent = t.text || "图片";
+        if (t.type === "image") link.textContent = t.text || tr("图片");
         else append(link, t.tokens, depth + 1);
         parent.append(link);
         continue;

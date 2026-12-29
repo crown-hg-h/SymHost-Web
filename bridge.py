@@ -12,13 +12,19 @@ import threading
 import time
 import uuid
 from collections import deque
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import approvals
+import artifacts
 import codex_chat
 import desktop_queue
+import progress
 import providers
+import quota
+import rooms
+import shared_codex
 import uploads
 
 BIN = Path(
@@ -28,6 +34,7 @@ BIN = os.getenv("CODEX_BIN") or (
     str(BIN) if BIN.is_file() else shutil.which("codex") or "codex"
 )
 
+NO_DIRECT = "无法连接桌面端当前任务，消息未发送。请用共享启动器打开 ChatGPT，或在设置中允许排队。"
 LOCK_ERROR = "Codex 会话连接状态已变化，请刷新后选择原会话或分支。"
 
 
@@ -42,36 +49,6 @@ def occupied(sid):
     except OSError:
         pass
     return False
-
-
-def command(sid=None, images=(), fork=False):
-    cmd = [
-        str(BIN),
-        "exec",
-        "--sandbox",
-        "read-only",
-        "--skip-git-repo-check",
-        "--json",
-        "--ignore-user-config",
-        "--web-search",
-        "disabled",
-    ]
-    for flag in [
-        "shell_tool",
-        "unified_exec",
-        "apps",
-        "plugins",
-        "hooks",
-        "multi_agent",
-    ]:
-        cmd.extend(["--disable", flag])
-    if sid:
-        cmd.append("fork" if fork else "resume")
-    for path in images:
-        cmd.extend(["--image", path])
-    if sid:
-        cmd.append(sid)
-    return cmd + ["-"]
 
 
 def environment():
@@ -105,6 +82,39 @@ ID = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 lock = threading.RLock()
 jobs = {}
 events = {}
+# jobs[sid] represents the room in the sidebar. Each user message has its own
+# discussion and stop handle, but a native member session has just one writer.
+discussions = {}
+available = threading.Condition(lock)
+
+
+def acquire_member(job, name):
+    sid = job["key"]
+    with available:
+        job.pop("using", None)
+        job.pop("started", None)
+        job.update(waitingFor=name, speaker=name, steps={})
+        available.notify_all()
+
+        def ready():
+            for other in discussions.get(sid, []):
+                if other is job:
+                    continue
+                if other.get("using") == name or (
+                    other.get("waitingFor") == name
+                    and other["messageId"] < job["messageId"]
+                ):
+                    return False
+            return True
+
+        available.wait_for(lambda: job.get("stop") or ready())
+        if job.get("stop"):
+            return False
+        job.pop("waitingFor")
+        job["using"] = name
+        return True
+
+
 root = Path.home() / ".codex/sessions"
 chatdir = providers.BASE
 
@@ -224,11 +234,85 @@ def active(path, size, mtime):
 @lru_cache(12)
 def history(path, size, mtime):
     messages = deque(maxlen=120)
-    for role, ts, txt, photos in codex_chat.messages(path, with_images=True):
+    for role, ts, txt, photos, run in codex_chat.messages(
+        path, with_images=True, with_progress=True
+    ):
         messages.append(
             {"role": role, "time": ts, "text": txt[:64000], "images": photos}
         )
+        if run is not None:
+            messages[-1]["run"] = run
+    for msg in messages:
+        for step in msg.get("run", {}).get("steps", []):
+            step.pop("call", None)
     return list(messages)
+
+
+def chat_messages(entry, detail):
+    path, st, row = entry
+    if row["provider"] == "codex":
+        return history(path, st.st_size, st.st_mtime_ns)
+    if row["provider"] == "claude":
+        return providers.claude_history(path, st.st_mtime_ns)[2]
+    return detail or (providers.ag_history(path, st.st_mtime_ns) if path else [])
+
+
+def invite_history(body, rows, groups=None):
+    source = body.get("source")
+    if not source:
+        return []
+    count = body.get("historyCount")
+    if (
+        body["sid"] != "new"
+        or not isinstance(source, str)
+        or (source not in rows and source not in (groups or {}))
+        or type(count) is not int
+        or count not in (0, 20, 120)
+    ):
+        raise ValueError("请选择有效的原会话和共享范围。")
+    if groups and source in groups:
+        if groups[source]["projectId"] != body.get("project"):
+            raise ValueError("请保留原会话的项目。")
+        return (
+            [
+                m
+                for m in rooms.history(source)["messages"]
+                if m["role"] in ("user", "assistant") and m["text"].strip()
+            ][-count:]
+            if count
+            else []
+        )
+    entry = rows[source]
+    row = entry[2]
+    members = body.get("members")
+    if (
+        not isinstance(members, list)
+        or not members
+        or not isinstance(members[0], dict)
+        or members[0].get("provider") != row["provider"]
+    ):
+        raise ValueError("请保留原会话的智能体。")
+    if row.get("projectId") and row["projectId"] != body.get("project"):
+        raise ValueError("请保留原会话的项目。")
+    if not count:
+        return []
+    detail = []
+    if row["provider"] == "agy" and not row.get("readonly"):
+        try:
+            detail, _ = providers.ag_detail(source[4:])
+        except (OSError, ValueError, KeyError):
+            if not entry[0]:
+                raise ValueError("暂时无法获取原会话记录。")
+    texts = [
+        m
+        for m in chat_messages(entry, detail)
+        if m["role"] in ("user", "assistant")
+        and m["text"].strip()
+        and not (m.get("images") and m["text"] == "图片")
+    ]
+    return [
+        {k: m[k] for k in ("role", "text", "time") if k in m} for m in texts[-count:]
+    ]
 
 
 def busy(sid, entry):
@@ -248,6 +332,16 @@ def busy(sid, entry):
 
 
 def terminate(proc):
+    if isinstance(proc, shared_codex.Connection):
+        # A close can discard an unacknowledged interrupt. Use a separate
+        # request so that the job's reader can keep handling its notifications.
+        try:
+            if proc.turn:
+                with desktop_queue.connection(5) as request:
+                    request(2, "turn/interrupt", proc.turn)
+        finally:
+            proc.ws.close()
+        return
     if proc.poll() is None:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -262,13 +356,20 @@ def assign(job, actual):
         jobs[actual] = job
 
 
+def idle_remaining(job):
+    seconds = job.get("idleMinutes", 30) * 60
+    return (
+        seconds if "approval" in job else seconds - (time.monotonic() - job["activeAt"])
+    )
+
+
 def run_ag(job, text, images=()):
-    old = job["key"]
-    sid = old[4:] if old != "new" else ""
+    old = "new" if job.get("speaker") else job["key"]
+    sid = old[4:] if old != "new" else job.get("native", "")
     if sid and providers.ag_detail(sid, True)[1]:
         return False
     payload = {"id": sid, "text": text}
-    if not sid and job["cwd"] != str(chatdir):
+    if not sid and (job.get("speaker") or job["cwd"] != str(chatdir)):
         payload["cwd"] = job["cwd"]
     with uploads.files(images, "agy") as paths:
         if paths:
@@ -277,28 +378,49 @@ def run_ag(job, text, images=()):
     actual = out.get("id", "")
     if not ID.fullmatch(actual) or (sid and sid != actual):
         raise ValueError()
-    if not sid:
+    if not sid and not job.get("speaker"):
         assign(job, "agy-" + actual)
+    if job.get("speaker"):
+        approvals.remember(job, actual)
     start = time.monotonic()
-    while time.monotonic() - start < 600:
+    job["activeAt"] = start
+    updated = None
+    while True:
         if job.get("stop"):
             providers.gateway("stop", {"id": actual}, timeout=20)
             return True
         time.sleep(1.5)
         rows, connected = providers.ag_list(True)
         cur = rows.get(actual)
+        if connected and cur and cur.get("updatedAt") != updated:
+            updated = cur.get("updatedAt")
+            progress.activity(job, "正在处理")
+        if job.get("idleMinutes", 30) and idle_remaining(job) <= 0:
+            raise approvals.ClientError(
+                "反重力桌面长时间无更新，已停止等待。请在桌面端确认任务状态。"
+            )
         if (
             connected
             and cur
             and not cur.get("running")
             and time.monotonic() - start > 5
         ):
+            if job.get("speaker"):
+                detail, waiting = providers.ag_detail(actual, True)
+                if waiting:
+                    return False
+                last_user = max(
+                    (i for i, m in enumerate(detail) if m["role"] == "user"), default=-1
+                )
+                job["answer"] = "\n\n".join(
+                    m["text"]
+                    for m in detail[last_user + 1 :]
+                    if m["role"] == "assistant"
+                )
             return True
-    return False
 
 
 def submit_shared(job, path, offset, text, images):
-    # Do not resume or steer the desktop thread. Only enqueue the user's confirmed input.
     sid = job["key"]
     outcome = "uncertain"
     error = ""
@@ -307,6 +429,22 @@ def submit_shared(job, path, offset, text, images):
         if not occupied(sid):
             outcome = "failed"
             error = LOCK_ERROR
+        elif turn := desktop_queue.shared_turn(sid, include_id=True):
+            result = desktop_queue.rpc(
+                *settings,
+                "turn/steer",
+                dict(
+                    threadId=sid,
+                    expectedTurnId=turn,
+                    clientUserMessageId=job["request"],
+                    input=uploads.codex_input(text, images),
+                ),
+            )
+            if result.get("turnId") == turn:
+                outcome = "delivered"
+        elif job.get("directOnly"):
+            outcome = "failed"
+            error = NO_DIRECT
         else:
             item = desktop_queue.add(settings, sid, job["request"], text, images)
             with lock:
@@ -334,131 +472,370 @@ def worker(job, text, images=()):
         execute(job, text, images, stack)
 
 
+def finish(job, completed, error):
+    with lock:
+        sid = job["key"]
+        if sid in discussions:
+            running = discussions[sid]
+            running.remove(job)
+            if running:
+                jobs[sid] = running[0]
+            else:
+                del discussions[sid]
+                jobs.pop(sid, None)
+            available.notify_all()
+        else:
+            jobs.pop(sid, None)
+        job["state"] = (
+            "stopped" if job.get("stop") else ("done" if completed else "failed")
+        )
+        job["error"] = "" if completed or job.get("stop") else error
+        job["end"] = time.time()
+        job.pop("answer", None)
+        job.pop("steps", None)
+        events[sid] = job
+        if len(events) > 128:
+            events.pop(next(iter(events)))
+
+
+def discuss(job, room, targets):
+    sid = room["sid"]
+    spoken = set()
+    following = []
+    failed = False
+    round_no = 1
+    try:
+        while (targets or following) and not job.get("stop"):
+            if not targets:
+                targets, following = following, []
+                round_no += 1
+                spoken.clear()
+            member = targets.pop(0)
+            if not acquire_member(job, member["name"]):
+                break
+            spoken.add(member["name"])
+            native, seen = rooms.session(sid, member)
+            job.update(
+                steps={},
+                native=native,
+                bind=partial(rooms.bind, sid, member),
+                speaker=member["name"],
+                roundNumber=round_no,
+                provider=member["provider"],
+                model=member.get("model", ""),
+                speed=member.get("speed", ""),
+                permission=member.get("permission", ""),
+                effort=member.get("effort", ""),
+                answer="",
+                error="",
+            )
+            if member["provider"] == "claude" and not providers.claude_ready():
+                job["error"] = "Claude Code 的本机代理离线，请先启动 CC Switch。"
+            else:
+                prompt = rooms.prompt(
+                    room, member, round_no, seen, job.get("messageId"), job
+                )
+                worker(job, prompt)
+            job.pop("bind")
+            job.pop("native")
+            steps = list(job["steps"].values())
+            for step in steps:
+                if step["state"] == "running":
+                    step["state"] = (
+                        "stopped" if job.get("stop") or job["error"] else "unknown"
+                    )
+            if job.get("stop"):
+                if steps:
+                    rooms.append(sid, None, "", member, steps)
+                break
+            answer = job["answer"].strip()
+            if not job["error"] and rooms.needs_verification(
+                member["provider"], answer
+            ):
+                job["error"] = rooms.AG_VERIFY
+            if job["error"] or not answer:
+                failed = True
+                rooms.append(
+                    sid, "error", job["error"] or "未收到文字回复。", member, steps
+                )
+                continue
+            rooms.append(sid, "assistant", answer, member, steps, job.get("seen"))
+            for other in rooms.mentions(answer, room["members"]):
+                if other["name"] == member["name"] or other in targets:
+                    continue
+                if other["name"] not in spoken:
+                    targets.append(other)
+                elif round_no < room["maxRounds"] and other not in following:
+                    following.append(other)
+    except (sqlite3.Error, OSError):
+        finish(job, False, "无法读写群聊记录，请检查本机存储。")
+    except Exception:
+        finish(job, False, "群聊意外中断，请检查已收到的回复。")
+        raise
+    else:
+        finish(job, not failed, "")
+
+
+def wait_for_member_session(job, native):
+    # Do not hold the global job lock across a socket request.
+    try:
+        while not job.get("stop"):
+            owner = desktop_queue.shared_turn(native) if occupied(native) else ""
+            if owner == "":
+                if job.get("waitingSession"):
+                    job["afterRelease"] = True
+                    progress.activity(job, "正在恢复会话")
+                return True
+            with available:
+                if not job.get("waitingSession"):
+                    job["waitingSession"] = True
+                    progress.activity(
+                        job,
+                        "桌面端独占原会话 · 尚未发送，释放后自动继续"
+                        if owner is None
+                        else "原会话正在执行其他任务 · 结束后自动继续",
+                    )
+                remaining = idle_remaining(job) if job.get("idleMinutes", 30) else 1
+                if remaining <= 0:
+                    raise approvals.ClientError(
+                        "等待原会话超时，未发送消息。请在桌面端释放该会话后重试。"
+                    )
+                available.wait(timeout=min(1, remaining))
+        return False
+    finally:
+        job.pop("waitingSession", None)
+
+
 def execute(job, text, images, stack):
-    sid = job["key"]
+    group = bool(job.get("speaker"))
+    sid = "new" if group else job["key"]
+    native = job.get("native")
+    now = time.monotonic()
+    job.update(
+        started=now,
+        activeAt=now,
+        activity="正在恢复会话" if native else "正在连接客户端",
+        operations=0,
+        timedOut=False,
+        denied=False,
+        pendingNotes=[],
+    )
     proc = None
     timer = None
     error = ""
     completed = False
     try:
         provider = job["provider"]
-        if provider == "agy":
+        model = job.get("model") if group else None
+        permission = job.get("permission", "")
+        if provider == "agy" and not model and not permission:
             completed = run_ag(job, text, images)
             if not completed:
                 error = "请到 Antigravity 桌面端确认任务状态。"
             return
-        if provider == "claude":
-            cmd = providers.claude_command(sid[7:] if sid != "new" else None)
+        if provider == "agy":
+            cmd = [providers.agy_bin(), "acp", "--stdio", "--sandbox"]
+        elif provider == "codex":
+            if group and native and not wait_for_member_session(job, native):
+                return
+            cmd = [str(BIN), "app-server", "--stdio"]
+            if not permission:
+                cmd.extend(
+                    [
+                        "--disable",
+                        "shell_tool",
+                        "--disable",
+                        "unified_exec",
+                        "-c",
+                        "mcp_servers={}",
+                        "-c",
+                        'web_search="disabled"',
+                    ]
+                )
+            if not group:
+                job.update(permission="", images=images)
+                if sid == "new":
+                    job["bind"] = partial(assign, job)
+                else:
+                    job["native"] = sid
+            for flag in ("apps", "plugins", "hooks", "multi_agent"):
+                cmd.extend(["--disable", flag])
+        elif provider == "claude":
+            cmd = providers.claude_command(
+                sid[7:] if sid != "new" else native, job.get("speed", ""), permission
+            )
+            if permission:
+                text = (
+                    json.dumps(
+                        dict(type="user", message=dict(role="user", content=text))
+                    )
+                    + "\n"
+                )
             if images:
-                cmd[cmd.index("--output-format") + 1] = "stream-json"
-                cmd.extend(["--verbose", "--input-format", "stream-json"])
+                cmd.extend(["--input-format", "stream-json"])
                 text = uploads.claude_input(images, text)
-            if sid == "new":
+            if group:
+                if not native:
+                    cmd.extend(["--session-id", str(uuid.uuid4())])
+                if model:
+                    cmd.extend(["--model", model])
+                if job.get("effort"):
+                    cmd.extend(["--effort", job["effort"]])
+            elif sid == "new":
                 chosen = str(uuid.uuid4())
                 cmd.extend(["--session-id", chosen])
                 sid = "claude-" + chosen
                 assign(job, sid)
+        shared = provider == "codex" and group and shared_codex.SOCKET
+        if shared:
+            proc = shared_codex.Connection()
+            stack.callback(proc.ws.close)
         else:
-            paths = stack.enter_context(uploads.files(images, provider))
-            parent = job.get("forkFrom")
-            cmd = command(
-                parent or (None if sid == "new" else sid), paths, bool(parent)
+            proc = subprocess.Popen(
+                cmd,
+                cwd=job["cwd"],
+                env=environment(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
             )
-        proc = subprocess.Popen(
-            cmd,
-            cwd=job["cwd"],
-            env=environment(),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        # Keep just the diagnostic category. Never expose raw stderr, credentials or prompts.
-        diagnostics = set()
+            stack.callback(proc.stdout.close)
+            stack.callback(proc.stdin.close)
+            # Keep just the diagnostic category. Never expose raw stderr, credentials or prompts.
+            diagnostics = set()
 
-        def read_errors():
-            with proc.stderr as output:
-                for line in output:
-                    if b"active writer" in line or b"thread-store conflict" in line:
-                        diagnostics.add("lock")
-                    if b"not found" in line and b"thread" in line:
-                        diagnostics.add("missing")
+            def read_errors():
+                with proc.stderr as output:
+                    for line in output:
+                        if b"active writer" in line or b"thread-store conflict" in line:
+                            diagnostics.add("lock")
+                        if (
+                            b"not found" in line and b"thread" in line
+                        ) or b"No conversation found with session ID" in line:
+                            diagnostics.add("missing")
 
-        reader = threading.Thread(target=read_errors, daemon=True)
-        reader.start()
+            reader = threading.Thread(target=read_errors, daemon=True)
+            reader.start()
         with lock:
             job["proc"] = proc
             if job.get("stop"):
                 terminate(proc)
-        timer = threading.Timer(600, terminate, args=(proc,))
-        timer.daemon = True
-        timer.start()
+
+        def check_idle():
+            nonlocal timer
+            with lock:
+                if (
+                    job.get("proc") is not proc
+                    or job.get("stop")
+                    or (not shared and proc.poll() is not None)
+                ):
+                    return
+                remaining = idle_remaining(job)
+                if remaining <= 0:
+                    job["timedOut"] = True
+                    terminate(proc)
+                else:
+                    timer = threading.Timer(remaining, check_idle)
+                    timer.daemon = True
+                    timer.start()
+
+        if job.get("idleMinutes", 30):
+            check_idle()
+        if provider in ("agy", "codex"):
+            run = approvals.antigravity if provider == "agy" else approvals.codex
+            job["answer"] = run(proc, job, text, lock)
+            completed = True
+            return
         proc.stdin.write(text.encode())
-        proc.stdin.close()
+        if permission:
+            proc.stdin.flush()
+        else:
+            proc.stdin.close()
         for line in proc.stdout:
             try:
                 ev = json.loads(line)
             except ValueError:
                 continue
             typ = ev.get("type")
-            if provider == "claude":
-                if typ == "result":
-                    actual = ev.get("session_id", "")
-                    if not ID.fullmatch(actual) or (
-                        sid != "new" and sid != "claude-" + actual
-                    ):
-                        error = "Claude 会话未能恢复。"
-                        break
-                    if not ev.get("is_error") and ev.get("subtype") == "success":
-                        if sid == "new":
-                            assign(job, "claude-" + actual)
-                        completed = True
-                    else:
-                        error = "Claude Code 无法回复，请检查登录、模型和额度。"
-                continue
-            if typ == "thread.started":
-                actual = ev.get("thread_id", "")
-                if not ID.fullmatch(actual) or (sid != "new" and actual != sid):
-                    error = "会话 ID 不一致，已停止。"
-                    terminate(proc)
+            if typ in (
+                "assistant",
+                "user",
+                "tool_progress",
+                "control_request",
+                "result",
+            ):
+                progress.activity(job, "正在处理")
+            if group and typ == "system" and ev.get("subtype") == "init":
+                approvals.remember(job, ev["session_id"])
+            if typ in ("assistant", "user"):
+                progress.claude(job, ev)
+            if typ == "control_request" and permission:
+                approvals.claude_response(proc, job, ev, lock)
+            if typ == "rate_limit_event":
+                quota.record_claude(ev.get("rate_limit_info") or {})
+            if typ == "result":
+                proc.stdin.close()
+                actual = ev.get("session_id", "")
+                if not ID.fullmatch(actual) or (
+                    sid != "new" and sid != "claude-" + actual
+                ):
+                    error = "Claude 会话未能恢复。"
                     break
-                if sid == "new":
-                    with lock:
-                        jobs.pop("new", None)
-                        sid = actual
-                        job["key"] = actual
-                        jobs[sid] = job
-            elif typ == "turn.completed":
-                completed = True
-            elif typ in ("error", "turn.failed"):
-                msg = str(ev.get("message") or ev.get("error", "")).lower()
-                error = (
-                    "请在 Mac 上重新登录 Codex。"
-                    if any(x in msg for x in ("401", "unauthorized", "expired token"))
-                    else "模型服务暂时不可用，请检查 Mac 网络和 Codex 额度。"
-                )
+                if not ev.get("is_error") and ev.get("subtype") == "success":
+                    if group:
+                        approvals.remember(job, actual)
+                        job["answer"] = ev.get("result") or ""
+                    elif sid == "new":
+                        assign(job, "claude-" + actual)
+                    completed = True
+                else:
+                    error = approvals.failure(ev.get("result") or ev.get("errors"))
         proc.wait(timeout=8)
         reader.join(timeout=1)
         if "lock" in diagnostics:
             error = LOCK_ERROR
         elif "missing" in diagnostics:
-            error = "Codex 找不到原会话，请刷新列表。"
+            if native:
+                raise approvals.SessionMissing
+            error = "Claude 会话未能恢复。"
         elif not completed and not error:
             error = (
-                "回复超过 10 分钟，请检查会话记录。"
-                if proc.returncode == -signal.SIGTERM
-                else f"{'Codex' if provider == 'codex' else 'Claude Code'} 未完成回复（退出码 {proc.returncode}），请检查桌面端。"
+                f"Claude Code 未完成回复（退出码 {proc.returncode}），请检查桌面端。"
             )
-    except Exception:
-        error = (
-            "Antigravity 连接失败，请检查桌面端后刷新。"
-            if job["provider"] == "agy"
-            else "未能完成请求，请检查登录和网络。"
-        )
+    except approvals.SessionMissing:
+        if group:
+            error = "暂时找不到原会话，已保留会话关联。请检查客户端后重试。"
+        else:
+            error = "Codex 找不到原会话，请刷新列表。"
+    except approvals.ClientError as exc:
+        error = str(exc)
+    except approvals.ModeUnavailable:
+        error = "客户端未应用所选审核权限，未发送消息。请检查群设置与客户端权限。"
+    except FileNotFoundError:
+        error = f"未找到 {provider} 或项目目录，请检查安装和路径。"
+    except (EOFError, StopIteration, BrokenPipeError):
+        error = "客户端连接提前关闭，未收到完整回复。"
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        subprocess.SubprocessError,
+    ) as exc:
+        error = approvals.failure(exc)
     finally:
-        if timer:
-            timer.cancel()
-        if proc and proc.poll() is None:
+        with lock:
+            job.pop("proc", None)
+            if not group:
+                job.pop("bind", None)
+                job.pop("images", None)
+                job.pop("native", None)
+            job.pop("pendingNotes", None)
+            job.pop("afterRelease", None)
+            if timer:
+                timer.cancel()
+        if proc and not shared and proc.poll() is None:
             terminate(proc)
             try:
                 proc.wait(timeout=4)
@@ -466,27 +843,53 @@ def execute(job, text, images, stack):
                 proc.kill()
                 proc.wait()
         with lock:
-            sid = job["key"]
-            jobs.pop(sid, None)
-            job["state"] = (
-                "stopped" if job.get("stop") else ("done" if completed else "failed")
-            )
-            job["error"] = (
-                ""
-                if completed or job.get("stop")
-                else (error or "请求已中断，请稍后重试。")
-            )
-            job["end"] = time.time()
-            job.pop("proc", None)
-            events[sid] = job
-            if len(events) > 128:
-                events.pop(next(iter(events)))
+            if job["timedOut"]:
+                completed = False
+                error = (
+                    "长时间未收到任务进度，已超时停止。可调整空闲超时后发送「继续」。"
+                )
+            elif job["denied"] and (not completed or not job.get("answer")):
+                completed = False
+                error = "本次操作未获批准。"
+            if group:
+                job["error"] = "" if completed else error
+            else:
+                finish(job, completed, error or "请求已中断，请稍后重试。")
 
 
 def safe_job(j):
-    return {
-        k: j[k] for k in ("key", "state", "error", "request", "end", "shared") if k in j
+    result = {
+        k: j[k]
+        for k in (
+            "key",
+            "state",
+            "error",
+            "request",
+            "end",
+            "shared",
+            "speaker",
+            "roundNumber",
+            "waitingFor",
+            "waitingSession",
+            "messageId",
+            "approval",
+        )
+        if k in j
     }
+
+    if j.get("steerKey") and not (j.get("stop") or j.get("approval") or j.get("steer")):
+        result["steerKey"] = j["steerKey"]
+    if j.get("state") == "running" and "started" in j:
+        now = time.monotonic()
+        result.update(
+            elapsed=int(now - j["started"]),
+            idle=int(now - j["activeAt"]),
+            activity=j["activity"],
+            operations=j["operations"],
+            steps=list(j.get("steps", {}).values()),
+            idleMinutes=j.get("idleMinutes", 30),
+        )
+    return result
 
 
 def handle(handler, post):
@@ -516,13 +919,45 @@ def handle(handler, post):
         return reply(403, {"error": "仅支持从本机总控台访问。"})
     action = url.path.removeprefix("/api/codex-chat/")
     try:
+        if not post and action in ("models", "quota"):
+            provider = parse_qs(url.query).get("provider", [""])[0]
+            if provider not in rooms.ENGINES:
+                return reply(400, {"error": "请选择有效工具。"})
+            if action == "quota":
+                settings = (
+                    (BIN, environment(), chatdir) if provider == "codex" else None
+                )
+                return reply(200, quota.read(provider, settings))
+            try:
+                return reply(200, {"models": providers.model_choices(provider)})
+            except (OSError, subprocess.SubprocessError):
+                return reply(503, {"error": "未能获取模型列表，请检查本机客户端。"})
         if not post and action == "state":
             params = parse_qs(url.query)
             sid = params.get("sid", [""])[0]
             req = params.get("request", [""])[0]
+            attachment = params.get("file", [""])[0]
+            if attachment:
+                if not secrets.compare_digest(
+                    handler.headers.get("X-Chat-Token", "").encode(), TOKEN.encode()
+                ):
+                    return reply(403, {"error": "请刷新页面。"})
+                params.pop("rev", None)
             rows, projects, connected = providers.collect(threads())
+            rooms.hide_sessions(rows)
+            groups = rooms.listing(projects, sid)
             with lock:
                 status = [dict(v[2], busy=busy(k, v)) for k, v in rows.items()]
+                status.extend(
+                    dict(
+                        row,
+                        busy="web" if key in jobs else "",
+                        reviewing=any(
+                            "approval" in j for j in discussions.get(key, ())
+                        ),
+                    )
+                    for key, row in groups.items()
+                )
                 job = next(
                     (
                         v
@@ -533,13 +968,31 @@ def handle(handler, post):
                 )
                 if not job and sid != "new":
                     job = jobs.get(sid) or events.get(sid)
-                snapshot = safe_job(job or {})
+                if sid in discussions:
+                    turns = discussions[sid]
+                    focused = next((j for j in turns if "approval" in j), None)
+                    focused = focused or next(
+                        (j for j in turns if j["request"] == req), turns[0]
+                    )
+                    snapshot = safe_job(focused)
+                    snapshot["concurrent"] = [
+                        safe_job(j) for j in turns if j is not focused
+                    ]
+                else:
+                    snapshot = safe_job(job or {})
             if sid in rows and rows[sid][2]["provider"] == "codex":
                 result_row = next(r for r in status if r["sid"] == sid)
                 result_row["occupied"] = result_row["busy"] != "web" and occupied(sid)
                 result_row["canShare"] = result_row["occupied"] and can_share(
                     sid, rows[sid][0]
                 )
+                if (
+                    result_row["canShare"]
+                    and result_row["busy"] == "desktop"
+                    and shared_codex.SOCKET
+                ):
+                    with contextlib.suppress(OSError, approvals.ClientError):
+                        result_row["direct"] = bool(desktop_queue.shared_turn(sid))
                 if (
                     result_row["occupied"]
                     and snapshot.get("state") == "failed"
@@ -549,6 +1002,7 @@ def handle(handler, post):
             status.sort(key=lambda row: -row["updated"])
             result = {
                 "projects": projects.public(),
+                "permissionModes": approvals.MODES,
                 "defaultProject": projects.default,
                 "agyOnline": connected,
                 "threads": status,
@@ -556,7 +1010,9 @@ def handle(handler, post):
                 "job": snapshot,
                 "sid": sid,
             }
-            if sid in rows:
+            if sid in groups:
+                result.update(rooms.history(sid, params.get("rev", [""])[0]))
+            elif sid in rows:
                 path, st, row = rows[sid]
                 detail = []
                 if row["provider"] == "agy" and not row.get("readonly"):
@@ -594,19 +1050,27 @@ def handle(handler, post):
                     rev += "-" + str(int(time.time() / 2))
                 result["rev"] = rev
                 if params.get("rev", [""])[0] != rev:
-                    if row["provider"] == "codex":
-                        result["messages"] = history(path, st.st_size, st.st_mtime_ns)
-                    elif row["provider"] == "claude":
-                        result["messages"] = providers.claude_history(
-                            path, st.st_mtime_ns
-                        )[2]
-                    else:
-                        msgs = detail
-                        if not msgs and path:
-                            msgs = providers.ag_history(path, st.st_mtime_ns)
-                        result["messages"] = msgs
+                    result["messages"] = chat_messages(rows[sid], detail)
+            if "messages" in result:
+                selected = groups[sid] if sid in groups else rows[sid][2]
+                root = projects.items.get(selected.get("projectId"), {}).get("path")
+                files = artifacts.attachments(result["messages"], root)
+                if attachment in files:
+                    target = files[attachment]
+                    mime = artifacts.IMAGES.get(
+                        target.suffix.lower(), "application/octet-stream"
+                    )
+                    return handler.send_file(target, mime)
+                result["files"] = {
+                    href: dict(
+                        name=file.name, image=file.suffix.lower() in artifacts.IMAGES
+                    )
+                    for href, file in files.items()
+                }
+            if attachment:
+                return reply(404, {"error": "附件不可用。"})
             return reply(200, result)
-        if not post or action not in ("send", "stop"):
+        if not post or action not in ("send", "stop", "group", "approve"):
             return reply(404, {"error": "未知操作"})
         if (
             handler.headers.get("Origin") != "http://" + host
@@ -625,9 +1089,25 @@ def handle(handler, post):
         sid = body.get("sid")
         if not isinstance(sid, str) or not (
             sid == "new"
+            or (sid.startswith("group-") and ID.fullmatch(sid[6:]))
             or ID.fullmatch(sid.removeprefix("agy-").removeprefix("claude-"))
         ):
             raise ValueError
+        if action == "group":
+            rows, projects, _ = providers.collect(threads())
+            rooms.hide_sessions(rows)
+            groups = rooms.listing(projects)
+            try:
+                recent = invite_history(body, rows, groups)
+            except ValueError as exc:
+                return reply(400, {"error": str(exc)})
+            with lock:
+                if sid != "new" and sid in jobs:
+                    return reply(409, {"error": "请在本轮讨论结束后编辑群聊。"})
+                try:
+                    return reply(200, {"sid": rooms.save(body, projects, recent)})
+                except ValueError as exc:
+                    return reply(400, {"error": str(exc)})
         if action == "send":
             try:
                 images = uploads.decode(body.get("images", []))
@@ -635,10 +1115,90 @@ def handle(handler, post):
                 return reply(
                     400, {"error": "图片格式或大小不支持，请重新选择，最多 4 张。"}
                 )
+            if "steer" in body:
+                text = body.get("text")
+                req = body.get("request")
+                if (
+                    (sid.startswith("group-") and images)
+                    or not isinstance(text, str)
+                    or not 1 <= len(text.strip()) <= 12000
+                    or not isinstance(req, str)
+                    or not ID.fullmatch(req)
+                    or not body["steer"]
+                ):
+                    raise ValueError
+                with lock:
+                    job = next(
+                        (
+                            j
+                            for j in discussions.get(sid, [jobs.get(sid)])
+                            if j and j.get("steerKey") == body["steer"]
+                        ),
+                        None,
+                    )
+                    if (
+                        not job
+                        or job.get("stop")
+                        or job.get("approval")
+                        or job.get("steer")
+                    ):
+                        return reply(
+                            409,
+                            {"error": "当前任务暂时无法接收补充消息，请查看任务状态。"},
+                        )
+                    group = sid.startswith("group-")
+                    if group:
+                        targets = rooms.mentions(text, job["members"])
+                        if len(targets) != 1 or targets[0]["name"] != job["using"]:
+                            return reply(409, {"error": "请只点名正在执行的成员。"})
+
+                    def accepted():
+                        if group:
+                            job["messageId"] = rooms.append(sid, "user", text.strip())
+
+                    try:
+                        pending = approvals.steer(
+                            job, req, text.strip(), accepted, images
+                        )
+                    except (OSError, ValueError):
+                        return reply(
+                            409,
+                            {"error": "当前任务暂时无法接收补充消息，请查看任务状态。"},
+                        )
+                if not pending["done"].wait(8):
+                    return reply(
+                        504,
+                        {
+                            "error": "尚未收到客户端确认，请先查看消息记录，避免重复发送。"
+                        },
+                    )
+                if not pending["ok"]:
+                    return reply(
+                        409, {"error": "当前任务暂时无法接收补充消息，请查看任务状态。"}
+                    )
+                with lock:
+                    return reply(200, dict(safe_job(job), steered=True))
             rows, projects, connected = providers.collect(threads())
+            rooms.hide_sessions(rows)
         with lock:
+            if action == "send" and (sid == "new" or sid.startswith("group-")):
+                groups = rooms.listing(projects, sid)
+            if action == "approve":
+                if not any(
+                    approvals.decide(j, body.get("approval"), body.get("allow"))
+                    for j in discussions.get(sid, [jobs.get(sid)])
+                ):
+                    return reply(409, {"error": "审核请求已结束。"})
+                return reply(200, {"ok": True})
             if action == "stop":
-                item = jobs.get(sid)
+                item = next(
+                    (
+                        j
+                        for j in discussions.get(sid, [])
+                        if j["request"] == body.get("request")
+                    ),
+                    jobs.get(sid),
+                )
                 if sid == "new" and (
                     not item or item.get("request") != body.get("request")
                 ):
@@ -655,6 +1215,9 @@ def handle(handler, post):
                 if item.get("shared") and item["state"] != "queued":
                     return reply(409, {"error": "只能撤回尚未被桌面端接收的消息。"})
                 item["stop"] = True
+                available.notify_all()
+                if item.get("reviewEvent"):
+                    item["reviewEvent"].set()
                 if item.get("proc"):
                     terminate(item["proc"])
                 return reply(200, {"ok": True})
@@ -673,6 +1236,9 @@ def handle(handler, post):
             if fork and (sid == "new" or not ID.fullmatch(sid)):
                 raise ValueError
             req = body.get("request")
+            idle = body.get("idleMinutes", 30)
+            if type(idle) is not int or idle not in (0, 5, 10, 20, 30, 60, 120):
+                return reply(400, {"error": "请选择有效的空闲超时。"})
             if (
                 not isinstance(text, str)
                 or not 1 <= len(text.strip()) <= 12000
@@ -680,14 +1246,51 @@ def handle(handler, post):
                 or not ID.fullmatch(req)
             ):
                 raise ValueError
-            for item in [*jobs.values(), *events.values()]:
+            for item in [*jobs.values(), *events.values(), *discussions.get(sid, ())]:
                 if item["request"] == req:
                     return reply(200, safe_job(item))
+            if sid.startswith("group-"):
+                room = groups.get(sid)
+                if not room or room["readonly"]:
+                    return reply(404, {"error": "找不到群聊或关联项目。"})
+                if images:
+                    return reply(400, {"error": "群聊暂只支持文字消息。"})
+                if (sid not in jobs and len(jobs) >= 3) or len(
+                    discussions.get(sid, ())
+                ) >= 12:
+                    return reply(409, {"error": "当前排队任务较多，请稍后再发。"})
+                targets = rooms.mentions(text, room["members"])
+                if not targets and text.lstrip().startswith(("@", "＠")):
+                    return reply(400, {"error": "未找到点名的成员，请点击群成员昵称。"})
+                targets = targets or room["members"].copy()
+                job = dict(
+                    key=sid,
+                    idleMinutes=idle,
+                    request=req,
+                    state="running",
+                    members=room["members"],
+                    cwd=projects.items[room["projectId"]]["path"],
+                )
+                job["messageId"] = rooms.append(sid, "user", text.strip())
+                job["waitingFor"] = targets[0]["name"]
+                job["speaker"] = targets[0]["name"]
+                discussions.setdefault(sid, []).append(job)
+                jobs.setdefault(sid, job)
+                events.pop(sid, None)
+                threading.Thread(
+                    target=discuss,
+                    args=(job, room, targets),
+                    daemon=True,
+                ).start()
+                return reply(202, safe_job(job))
             if sid != "new":
                 entry = rows.get(sid)
                 if not entry:
                     return reply(404, {"error": "本机找不到该会话。"})
                 if shared:
+                    desktop_active = active(
+                        entry[0], entry[1].st_size, entry[1].st_mtime_ns
+                    )
                     if not occupied(sid) or not can_share(sid, entry[0]):
                         return reply(409, {"error": LOCK_ERROR})
                 elif (
@@ -744,6 +1347,7 @@ def handle(handler, post):
                 return reply(409, {"error": "请等待当前会话完成。"})
             job = {
                 "key": sid,
+                "idleMinutes": idle,
                 "request": req,
                 "state": "running",
                 "provider": provider,
@@ -754,7 +1358,14 @@ def handle(handler, post):
             jobs[sid] = job
             events.pop(sid, None)
             if shared:
-                job.update(shared=True, state="submitting")
+                # A desktop writer can accept queued messages without owning the
+                # active turn on our server. Never silently downgrade a steer.
+                job.update(
+                    shared=True,
+                    state="submitting",
+                    directOnly=body.get("allowQueue") is not True
+                    and (body.get("directOnly") is True or desktop_active),
+                )
                 threading.Thread(
                     target=submit_shared,
                     args=(job, entry[0], entry[1].st_size, text.strip(), images),
@@ -768,5 +1379,5 @@ def handle(handler, post):
         return reply(202, snap)
     except (TypeError, ValueError, UnicodeError):
         return reply(400, {"error": "请检查输入，最多 12,000 字。"})
-    except OSError:
+    except (OSError, sqlite3.Error):
         return reply(503, {"error": "暂时无法读取本机会话。"})

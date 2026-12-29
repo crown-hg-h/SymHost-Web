@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 from collections import deque
@@ -68,12 +69,30 @@ def key(path):
     return hashlib.sha256(str(path).encode()).hexdigest()[:24]
 
 
+def codex_projects():
+    folder = HOME / ".codex"
+    database = folder / ".codex-global-state.sqlite"
+    if database.is_file():
+        try:
+            with closing(
+                sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.5)
+            ) as db:
+                rows = db.execute(
+                    "SELECT key, value FROM settings WHERE scope='global' "
+                    "AND key IN ('local-projects', 'thread-project-assignments')"
+                )
+                return {key: json.loads(value) for key, value in rows}
+        except (sqlite3.Error, ValueError):
+            pass
+    return load(folder / ".codex-global-state.json")
+
+
 class Projects:
     def __init__(self):
         self.items = {}
         self.ids = {}
         self.default = self.add(BASE, "默认工作区")
-        data = load(HOME / ".codex/.codex-global-state.json")
+        data = codex_projects()
         self.assignments = data.get("thread-project-assignments", {})
         for ident, p in data.get("local-projects", {}).items():
             for root in p.get("rootPaths", []):
@@ -133,23 +152,76 @@ class Projects:
         return rows
 
 
-def claude_command(sid):
+def agy_bin():
+    return os.getenv("AGY_BIN") or shutil.which("agy") or str(HOME / ".local/bin/agy")
+
+
+def model_choices(provider):
+    if provider == "codex":
+        cache = load(HOME / ".codex/models_cache.json")
+        return {
+            m["slug"]: dict(
+                name=m.get("display_name") or m["slug"],
+                fast="fast" in m.get("additional_speed_tiers", []),
+                efforts=[
+                    level["effort"] for level in m.get("supported_reasoning_levels", [])
+                ],
+                defaultEffort=m.get("default_reasoning_level"),
+            )
+            for m in cache.get("models", [])
+            if m.get("slug") and m.get("visibility") == "list"
+        }
+    if provider == "claude":
+        return {
+            "sonnet": dict(name="Sonnet", efforts=["low", "medium", "high"]),
+            "opus": dict(
+                name="Opus",
+                fast=True,
+                efforts=["low", "medium", "high", "xhigh", "max"],
+            ),
+            "haiku": dict(name="Haiku"),
+        }
+    if provider == "agy":
+        output = subprocess.check_output(
+            [agy_bin(), "models"],
+            text=True,
+            timeout=15,
+            stderr=subprocess.DEVNULL,
+        )
+        return {
+            key: dict(name=name)
+            for line in output.splitlines()
+            if "\t" in line
+            for key, name in [line.split("\t", 1)]
+        }
+    raise ValueError("未知工具。")
+
+
+def claude_command(sid, speed="", permission=""):
+    settings = {"disableAllHooks": True}
+    if speed:
+        settings["fastMode"] = speed == "fast"
     args = [
         os.getenv("CLAUDE_BIN") or shutil.which("claude") or "/opt/homebrew/bin/claude",
         "-p",
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",
         "--tools",
-        "",
+        "Read,Glob,Grep,Edit,Write,Bash" if permission else "",
         "--permission-mode",
-        "dontAsk",
+        permission or "dontAsk",
         "--disable-slash-commands",
         "--strict-mcp-config",
         "--setting-sources",
         "user",
         "--settings",
-        '{"disableAllHooks":true}',
+        json.dumps(settings),
     ]
+    if permission:
+        args.extend(
+            ["--permission-prompt-tool", "stdio", "--input-format", "stream-json"]
+        )
     if sid:
         args.extend(["--resume", sid])
     return args

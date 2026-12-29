@@ -7,7 +7,7 @@ auth.tokenSource.file.path = "/absolute/path/to/frp.token"
 transport.tls.enable = true
 
 [[proxies]]
-name = "symhost-web"
+name = "family-is-all-you-need"
 type = "tcp"
 localIP = "127.0.0.1"
 localPort = 8443

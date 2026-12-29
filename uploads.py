@@ -86,6 +86,19 @@ def files(images, provider):
         yield paths
 
 
+def codex_input(text, images):
+    blocks = [{"type": "text", "text": text}]
+    for image in images:
+        blocks.append(
+            {
+                "type": "image",
+                "url": "data:image/jpeg;base64,"
+                + base64.b64encode(image).decode("ascii"),
+            }
+        )
+    return blocks
+
+
 def claude_input(images, text):
     blocks = [
         dict(

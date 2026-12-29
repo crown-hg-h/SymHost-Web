@@ -1,19 +1,73 @@
 """Use the bundled Codex queue protocol. The owning client keeps the only writer."""
 
-import base64
+import contextlib
 import json
+from functools import partial
 import subprocess
 import threading
 import time
+
+import approvals
+import shared_codex
+import uploads
 
 
 class QueueRejected(Exception):
     pass
 
 
+@contextlib.contextmanager
+def connection(timeout):
+    client = shared_codex.Connection(timeout=timeout)
+    try:
+
+        def ignore(event):
+            pass
+
+        approvals.initialize_codex(client, ignore)
+        yield partial(approvals.rpc, client, handle=ignore)
+    finally:
+        client.ws.close()
+
+
+def shared_turn(sid, *, include_id=False):
+    """None means another server owns it, an empty string means idle."""
+    if not shared_codex.SOCKET:
+        return None
+    with connection(4) as request:
+        loaded = request(2, "thread/loaded/list", {})
+        if sid not in loaded["data"]:
+            return None
+        thread = request(
+            3,
+            "thread/read",
+            dict(threadId=sid, includeTurns=include_id),
+        )["thread"]
+        if thread["status"]["type"] != "active":
+            return ""
+        if not include_id:
+            return True
+        for turn in reversed(thread["turns"]):
+            if turn["status"] == "inProgress":
+                return turn["id"]
+        raise QueueRejected
+
+
 def rpc(binary, env, cwd, operation, params):
-    if operation not in ("add", "delete", "list"):
+    if operation == "account/rateLimits/read":
+        method = operation
+    elif operation == "turn/steer" and shared_codex.SOCKET:
+        method = operation
+    elif operation in ("add", "delete", "list"):
+        method = "thread/queue/" + operation
+    else:
         raise ValueError("Unsupported queue operation")
+    if shared_codex.SOCKET:
+        try:
+            with connection(16) as request:
+                return request(2, method, params)
+        except approvals.ClientError as exc:
+            raise QueueRejected from exc
     cmd = [str(binary), "app-server", "--stdio"]
     for flag in [
         "shell_tool",
@@ -57,12 +111,12 @@ def rpc(binary, env, cwd, operation, params):
                 1,
                 "initialize",
                 dict(
-                    clientInfo=dict(name="symhost_web", version="1.0"),
+                    clientInfo=dict(name="family_is_all_you_need", version="1.0"),
                     capabilities=dict(experimentalApi=True),
                 ),
             )
             send(method="initialized")
-            return request(2, "thread/queue/" + operation, params)
+            return request(2, method, params)
         finally:
             timer.cancel()
             try:
@@ -80,14 +134,7 @@ def rpc(binary, env, cwd, operation, params):
 
 
 def add(settings, sid, request, text, images):
-    blocks = [{"type": "text", "text": text}]
-    for b in images:
-        blocks.append(
-            {
-                "type": "image",
-                "url": "data:image/jpeg;base64," + base64.b64encode(b).decode("ascii"),
-            }
-        )
+    blocks = uploads.codex_input(text, images)
     res = rpc(
         *settings, "add", dict(threadId=sid, clientUserMessageId=request, input=blocks)
     )["queuedSubmission"]
