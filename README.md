@@ -13,7 +13,7 @@
 在 Mac 上准备好 Python 3.11 或更新版本，并安装、登录至少一个支持的客户端。只用 Codex 就能建群，前端无需构建。
 
 ```bash
-git clone https://github.com/crown-hg-h/SymHost-Web.git family-is-all-you-need
+git clone https://github.com/crown-hg-h/family-is-all-you-need.git
 cd family-is-all-you-need
 python3 server.py
 ```
