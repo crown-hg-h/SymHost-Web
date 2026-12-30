@@ -59,6 +59,8 @@ FAMILY_CODEX_SOCKET="$HOME/.codex/family-codex.sock" .venv/bin/python server.py
 
 Quit ChatGPT with Command + Q and reopen it with [ChatGPT-Family.command](deploy/ChatGPT-Family.command). The launcher sets the connection for that launch only. Desktop support depends on your installed version.
 
+**Codex chats started or resumed by the web app use full access.** Codex can read and write files outside the project, run commands, and access the network without asking for approval. Desktop-managed chats retain desktop permissions. Group chats use each member’s settings.
+
 ## Mobile access
 
 **Leave your Mac at home and pick up the conversation on your phone.** Keep your Mac awake, online, and running the server. Use [FRP](deploy/frpc.toml.example) to forward public port 443 to [Caddy](deploy/Caddyfile.example) on the Mac. Caddy handles HTTPS and authentication before forwarding requests to the local app. Open `https://your-domain.example/chat/` on your phone to chat, check progress, and respond to web approval requests.

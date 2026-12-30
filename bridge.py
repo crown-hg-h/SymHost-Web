@@ -34,6 +34,7 @@ BIN = os.getenv("CODEX_BIN") or (
     str(BIN) if BIN.is_file() else shutil.which("codex") or "codex"
 )
 
+CODEX_SOLO_PERMISSION = "full-access"
 NO_DIRECT = "无法连接桌面端当前任务，消息未发送。请用共享启动器打开 ChatGPT，或在设置中允许排队。"
 LOCK_ERROR = "Codex 会话连接状态已变化，请刷新后选择原会话或分支。"
 
@@ -627,6 +628,12 @@ def execute(job, text, images, stack):
     try:
         provider = job["provider"]
         model = job.get("model") if group else None
+        if provider == "codex" and not group:
+            job.update(permission=CODEX_SOLO_PERMISSION, images=images)
+            if sid == "new":
+                job["bind"] = partial(assign, job)
+            else:
+                job["native"] = sid
         permission = job.get("permission", "")
         if provider == "agy" and not model and not permission:
             completed = run_ag(job, text, images)
@@ -652,12 +659,6 @@ def execute(job, text, images, stack):
                         'web_search="disabled"',
                     ]
                 )
-            if not group:
-                job.update(permission="", images=images)
-                if sid == "new":
-                    job["bind"] = partial(assign, job)
-                else:
-                    job["native"] = sid
             for flag in ("apps", "plugins", "hooks", "multi_agent"):
                 cmd.extend(["--disable", flag])
         elif provider == "claude":
@@ -811,7 +812,11 @@ def execute(job, text, images, stack):
     except approvals.ClientError as exc:
         error = str(exc)
     except approvals.ModeUnavailable:
-        error = "客户端未应用所选审核权限，未发送消息。请检查群设置与客户端权限。"
+        error = (
+            "客户端未应用所选审核权限，未发送消息。请检查群设置与客户端权限。"
+            if group or provider != "codex"
+            else "Codex 未启用完全访问权限，消息未发送。请检查客户端权限。"
+        )
     except FileNotFoundError:
         error = f"未找到 {provider} 或项目目录，请检查安装和路径。"
     except (EOFError, StopIteration, BrokenPipeError):
@@ -1003,6 +1008,7 @@ def handle(handler, post):
             result = {
                 "projects": projects.public(),
                 "permissionModes": approvals.MODES,
+                "codexSoloPermission": CODEX_SOLO_PERMISSION,
                 "defaultProject": projects.default,
                 "agyOnline": connected,
                 "threads": status,

@@ -46,7 +46,7 @@ const english = {
   "原会话正在执行其他任务，本次未发送。":
     "Another task is running in this chat. Message not sent.",
   切换侧栏: "Toggle sidebar",
-  "想从哪里开始？": "What would you like to work on?",
+  "今天和谁聊？": "Who would you like to chat with?",
   立即发送: "Send now",
   "正在处理 · 可直接补充消息": "Working · Send a follow-up anytime",
   "桌面端运行中 · 发送后由桌面端排队":
@@ -309,6 +309,10 @@ const english = {
     "Local history only. Start a new chat in this project.",
   "沿用反重力桌面端权限，项目作为工作目录提示。":
     "Uses Antigravity desktop permissions and the project as a working directory hint.",
+  "Codex 完全访问权限 · Shift + Enter 换行":
+    "Codex · Full access · Shift + Enter for a new line",
+  "Codex 未启用完全访问权限，消息未发送。请检查客户端权限。":
+    "Codex did not enable full access. Check client permissions. Your message was not sent.",
   " 只读对话 · Shift + Enter 换行":
     " · Read only · Shift + Enter for a new line",
   会话不可用: "Chat unavailable",
@@ -319,8 +323,8 @@ const english = {
   "请恢复原项目目录后继续讨论。":
     "Restore the original project folder to continue.",
   "发给全群，或 @成员": "Message everyone or @mention a member",
-  "不点名则全员依次发言 · 成员可互相 @ · 最多 {0} 轮":
-    "Everyone replies in order unless mentioned · Agents can @mention each other · Round limit {0}",
+  "未点名时全员依次回复 · 最多 {0} 轮":
+    "Without a mention, everyone replies in turn · Up to {0} rounds",
   "讨论进度 {0} · 可随时停止": "Round {0} · Stop anytime",
   邀请智能体: "Invite agent",
   搭档: "Partner",
@@ -343,6 +347,11 @@ const english = {
   等待你的审核: "Awaiting your approval",
   本机已连接: "Connected",
   连接中: "Connecting",
+  "正在加载 · 点此重试": "Loading · Tap to retry",
+  "会话显示失败，请刷新": "Display error. Reload the page.",
+  "连接超时，正在重试": "Timed out. Retrying…",
+  "网络中断，正在重试": "Offline. Retrying…",
+  "访问被拒绝 (403)": "Access denied (403)",
   "正在连接伐木累…": "Connecting to 伐木累…",
   "正在提交…": "Submitting…",
   "正在生成回复…": "Generating a reply…",

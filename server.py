@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import secrets
 import shutil
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -11,21 +12,30 @@ import bridge
 import rooms
 
 WEB = Path(__file__).resolve().parent / "web"
+SCRIPTS = ("marked.js", "i18n.js", "settings.js", "format.js", "sidebar.js", "chat.js")
 ASSETS = {
     "index.html": "text/html",
     "chat.css": "text/css",
-    "i18n.js": "application/javascript",
-    "settings.js": "application/javascript",
-    "sidebar.js": "application/javascript",
-    "chat.js": "application/javascript",
-    "marked.js": "application/javascript",
-    "format.js": "application/javascript",
+    **dict.fromkeys(SCRIPTS, "application/javascript"),
 }
 API = "/api/codex-chat/"
 
 
+def chat_page(nonce):
+    # Send the complete UI over the authenticated connection that loaded the page.
+    html = (WEB / "index.html").read_text(encoding="utf-8")
+    css = (WEB / "chat.css").read_text(encoding="utf-8")
+    scripts = "\n".join(
+        f'<script nonce="{nonce}">{(WEB / name).read_text(encoding="utf-8")}</script>'
+        for name in SCRIPTS
+    )
+    html = html.replace("<!--styles-->", f'<style nonce="{nonce}">{css}</style>')
+    return html.replace("<!--scripts-->", scripts).encode("utf-8")
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 35
+    nonce = None
 
     def log_message(self, *args):
         # Avoid logging session identifiers, query strings or message content.
@@ -35,9 +45,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        inline = (
+            f"script-src 'nonce-{self.nonce}'; style-src 'nonce-{self.nonce}'; "
+            if self.nonce
+            else ""
+        )
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data: blob:; object-src 'none'; "
+            inline
+            + "default-src 'self'; img-src 'self' data: blob:; object-src 'none'; "
             "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
         )
         super().end_headers()
@@ -75,6 +91,11 @@ class Handler(BaseHTTPRequestHandler):
             return bridge.handle(self, False)
         if path.startswith("/chat/"):
             name = path[6:] or "index.html"
+            if name == "index.html":
+                self.nonce = secrets.token_urlsafe(18)
+                return self.send_raw(
+                    200, chat_page(self.nonce), "text/html; charset=utf-8"
+                )
             if name in ASSETS:
                 return self.send_raw(
                     200, (WEB / name).read_bytes(), ASSETS[name] + "; charset=utf-8"

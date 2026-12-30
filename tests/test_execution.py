@@ -22,6 +22,33 @@ class ExecutionTests(unittest.TestCase):
             model="test",
         )
 
+    def test_codex_solo_full_access_on_start_and_resume(self):
+        for sid in ("new", "saved"):
+            with (
+                self.subTest(sid=sid),
+                patch.object(bridge, "environment", return_value={}),
+                patch.object(subprocess, "Popen") as popen,
+                patch.object(approvals, "codex") as run,
+                patch.object(bridge, "finish"),
+            ):
+                popen.return_value.stderr.__enter__.return_value = ()
+                job = dict(key=sid, provider="codex", cwd=os.getcwd(), idleMinutes=0)
+
+                def check_mode(proc, active, text, lock):
+                    settings = approvals.codex_start(active)
+                    self.assertEqual(settings["sandbox"], "danger-full-access")
+                    self.assertEqual(settings["approvalPolicy"], "never")
+                    self.assertEqual(active.get("native"), None if sid == "new" else sid)
+                    self.assertNotIn("forkFrom", active)
+                    return "done"
+
+                run.side_effect = check_mode
+                bridge.worker(job, "继续")
+                run.assert_called_once()
+                command = popen.call_args.args[0]
+                self.assertNotIn("shell_tool", command)
+                self.assertNotIn("unified_exec", command)
+
     def test_stalled_app_server_reports_timeout(self):
         # Exercise the actual stdio EOF path, without starting Codex.
         popen, timer = subprocess.Popen, threading.Timer

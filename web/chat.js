@@ -20,6 +20,7 @@ let sid = location.hash.slice(1),
   timer,
   epoch = 0,
   online = false,
+  connectionError = "",
   posting = false,
   currentJob = {},
   failure = "",
@@ -434,7 +435,7 @@ function updateProjects(d) {
     ? previous
     : defaultProject;
 }
-let permissions = {};
+let permissions = {}, codexSoloPermission;
 const modelLists = new Map();
 const effortLabels = {
   none: "关闭",
@@ -583,6 +584,7 @@ async function showQuota() {
       const card = el("section", "quotaCard");
       const title = el("h3", "tool " + provider, tools[provider]);
       const status = el("div", "quotaStatus", tr("查询中…"));
+      title.prepend(agentIcon(provider));
       card.append(title, status);
       list.append(card);
       try {
@@ -800,6 +802,17 @@ $("groupForm").onsubmit = async (event) => {
     $("saveGroup").disabled = $("cancelGroup").disabled = false;
   }
 };
+function agentIcon(provider) {
+  const ns = "http://www.w3.org/2000/svg";
+  const icon = document.createElementNS(ns, "svg");
+  const use = document.createElementNS(ns, "use");
+  use.setAttribute("href", "#i-" + provider);
+  icon.setAttribute("aria-hidden", "true");
+  icon.classList.add("agentIcon");
+  icon.append(use);
+  return icon;
+}
+
 function renderMentions(row) {
   const strip = $("mentions");
   const key = JSON.stringify([
@@ -813,8 +826,16 @@ function renderMentions(row) {
   strip.replaceChildren();
   for (const member of row?.members || []) {
     const button = el("button", "tool " + member.provider, "@" + member.name);
+    button.type = "button";
+    button.prepend(agentIcon(member.provider));
+    button.setAttribute(
+      "aria-label",
+      "@" + member.name + " · " + tools[member.provider],
+    );
     button.title =
       [
+        tools[member.provider],
+        member.model,
         member.role,
         member.effort && tr("推理强度") + " " + tr(effortLabels[member.effort]),
         tr(permissions[member.provider][member.permission || ""][0]),
@@ -894,8 +915,9 @@ function pick() {
   } else renderList();
 }
 $("tools").onclick = (e) => {
-  if (e.target.dataset.tool === undefined || posting) return;
-  tool = e.target.dataset.tool;
+  const button = e.target.closest("button[data-tool]");
+  if (!button || posting) return;
+  tool = button.dataset.tool;
   pick();
 };
 $("filter").onchange = () => {
@@ -1024,7 +1046,7 @@ function renderList() {
             (r.readonly ? tr(" · 仅查看") : ""),
         ),
       );
-      b.append(line, detail);
+      b.append(agentIcon(r.provider), line, detail);
       b.title = displayTitle(r);
       b.onclick = () => go(r.sid);
       parts.append(sidebarRow(r, b));
@@ -1240,8 +1262,10 @@ function renderMessages() {
       p = el("div", "bubble");
     if (m.role !== "user")
       bindAgentColors(article, m.provider || selected()?.provider, m.name);
+    let byline;
     if (m.provider) {
-      const byline = el("div", "speaker tool " + m.provider, m.name);
+      byline = el("div", "speaker tool " + m.provider, m.name);
+      byline.prepend(agentIcon(m.provider));
       byline.append(el("span", "", tools[m.provider]));
       article.append(byline);
     }
@@ -1265,8 +1289,8 @@ function renderMessages() {
       m.role === "assistant" ? projectFiles : {},
     );
     p.append(content);
-    article.append(
-      p,
+    article.append(p);
+    (byline || article).append(
       el(
         "time",
         "",
@@ -1288,9 +1312,24 @@ function renderMessages() {
   }
   if (!data.length && sid === "new") {
     const welcome = el("div", "welcome");
+    const choices = el("div", "providers");
+    choices.setAttribute("role", "group");
+    choices.setAttribute("aria-label", tr("工具"));
+    for (const { value } of $("provider").options) {
+      const button = el("button", "tool " + value, tools[value]);
+      button.value = value;
+      button.prepend(agentIcon(value));
+      button.onclick = () => {
+        $("provider").value = value;
+        $("provider").dispatchEvent(new Event("change"));
+        input.focus();
+      };
+      choices.append(button);
+    }
     welcome.append(
       document.querySelector(".wordmark svg").cloneNode(true),
-      el("h2", "", tr("想从哪里开始？")),
+      el("h2", "", tr("今天和谁聊？")),
+      choices,
     );
     fragment.append(welcome);
   } else if (!data.length)
@@ -1561,6 +1600,12 @@ function update() {
     : tr("未关联项目");
   $("path").title = project?.path || "";
   $("provider").disabled = $("project").disabled = running || posting;
+  if (isNew) {
+    for (const button of flow.querySelectorAll(".providers button")) {
+      button.disabled = $("provider").disabled;
+      button.setAttribute("aria-pressed", String(button.value === engine));
+    }
+  }
   input.disabled = !!readOnly || waiting;
   input.placeholder = waiting
     ? tr("请在桌面端处理")
@@ -1573,7 +1618,9 @@ function update() {
       : tr("仅有本地记录，可在此项目新建对话。")
     : engine === "agy"
       ? tr("沿用反重力桌面端权限，项目作为工作目录提示。")
-      : tools[engine] + tr(" 只读对话 · Shift + Enter 换行");
+      : engine === "codex" && codexSoloPermission === "full-access"
+        ? tr("Codex 完全访问权限 · Shift + Enter 换行")
+        : tools[engine] + tr(" 只读对话 · Shift + Enter 换行");
   $("title").textContent = row
     ? displayTitle(row)
     : sid && sid !== "new"
@@ -1595,7 +1642,7 @@ function update() {
   if (group && !readOnly) {
     input.placeholder = tr("发给全群，或 @成员");
     $("hint").textContent = tr(
-      "不点名则全员依次发言 · 成员可互相 @ · 最多 {0} 轮",
+      "未点名时全员依次回复 · 最多 {0} 轮",
       row.maxRounds || 1,
     );
     if (online)
@@ -1617,9 +1664,11 @@ function update() {
   if (tasks.some((j) => j.approval))
     $("state").textContent = tr("等待你的审核");
   $("state").classList.toggle("running", busy);
-  $("online").textContent = online ? tr("本机已连接") : tr("连接中");
+  $("online").textContent = online
+    ? tr("本机已连接")
+    : tr(connectionError || "连接中");
   $("online").classList.toggle("good", online);
-  const error = tr(failure || currentJob.error);
+  const error = tr(failure || connectionError || currentJob.error);
   $("notice").textContent =
     error ||
     (!online
@@ -1788,35 +1837,46 @@ function go(id, replace = false) {
 async function api(action, data, photo = false) {
   const headers = { "X-SymHost": "chat-v1" };
   if (photo) headers["X-Chat-Token"] = token;
-  const opts = {
-    headers,
-    cache: "no-store",
-    signal: AbortSignal.timeout(data?.images?.length ? 65000 : 20000),
-  };
+  const controller = new AbortController();
+  const opts = { headers, cache: "no-store", signal: controller.signal };
   if (data) {
     headers["Content-Type"] = "application/json";
     headers["X-Chat-Token"] = token;
     opts.method = "POST";
     opts.body = JSON.stringify(data);
   }
-  const r = await fetch("/api/codex-chat/" + action, opts);
-  if (r.status === 413) throw Error(tr("图片过大，请减少数量。"));
-  if (r.status === 401) throw Error(tr("登录已失效，请重新登录。"));
-  const d = await r.json().catch(() => {
-    throw Error(tr("服务暂时不可用，请检查网络连接。"));
-  });
-  if (!r.ok) throw Error(tr(d.error) || tr("请求未完成。"));
-  return d;
+  const timeout = setTimeout(
+    () => controller.abort(),
+    data?.images?.length ? 65000 : 20000,
+  );
+  try {
+    const r = await fetch("/api/codex-chat/" + action, opts);
+    if (r.status === 413) throw Error(tr("图片过大，请减少数量。"));
+    if (r.status === 401) throw Error(tr("登录已失效，请重新登录。"));
+    const d = await r.json().catch((err) => {
+      if (err.name === "AbortError") throw err;
+      if (r.status === 403) throw Error(tr("访问被拒绝 (403)"));
+      throw Error(tr("服务暂时不可用，请检查网络连接。"));
+    });
+    if (!r.ok) throw Error(tr(d.error) || tr("请求未完成。"));
+    return d;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 async function refresh() {
   clearTimeout(timer);
   const my = ++epoch;
+  let received = false;
   try {
     const d = await api("state?" + new URLSearchParams({ sid, rev, request }));
     if (my !== epoch) return;
+    received = true;
+    connectionError = "";
     online = true;
     rows = d.threads;
     token = d.token;
+    codexSoloPermission = d.codexSoloPermission;
     updateProjects(d);
     if (!sid && !mobile.matches) {
       go(filtered()[0]?.sid || "new", true);
@@ -1916,7 +1976,17 @@ async function refresh() {
     renderList();
     renderMessages();
   } catch (e) {
-    if (my === epoch) online = false;
+    if (my !== epoch) return;
+    online = false;
+    if (received) {
+      connectionError = "会话显示失败，请刷新";
+      listKey = flowKey = "";
+    } else if (e.name === "AbortError") {
+      connectionError = "连接超时，正在重试";
+    } else {
+      connectionError =
+        e.name === "TypeError" ? "网络中断，正在重试" : e.message;
+    }
   } finally {
     if (my === epoch) {
       update();

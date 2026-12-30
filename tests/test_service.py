@@ -435,6 +435,25 @@ class ServiceTests(unittest.TestCase):
                 worker.assert_not_called()
                 self.assertEqual(log.read_bytes(), original)
 
+    def test_chat_bootstrap(self):
+        conn = HTTPConnection("127.0.0.1", self.http.server_port, timeout=4)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/chat/")
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        policy = response.getheader("Content-Security-Policy")
+        html = response.read()
+        nonce = html.split(b'<style nonce="', 1)[1].split(b'"', 1)[0]
+        for kind in ("style", "script"):
+            self.assertIn(f"{kind}-src 'nonce-{nonce.decode()}'", policy)
+        self.assertNotIn(b"<script src=", html)
+        self.assertNotIn(b'rel="stylesheet"', html)
+        self.assertEqual(html.count(b'<script nonce="' + nonce + b'"'), 6)
+        self.assertLess(
+            html.index(b"function applyPalette("), html.index(b"function theme(")
+        )
+        self.assertIn(b"function refresh(", html)
+
     def test_static_allowlist(self):
         self.assertEqual(self.request("/")[0], 302)
         for name in server.ASSETS:
@@ -461,7 +480,9 @@ class ServiceTests(unittest.TestCase):
             collect.return_value = ({}, projects, False)
             status, payload = self.request(route, **header)
             self.assertEqual(status, 200)
-            self.assertEqual(json.loads(payload)["threads"], [])
+            state = json.loads(payload)
+            self.assertEqual(state["threads"], [])
+            self.assertEqual(state["codexSoloPermission"], "full-access")
 
     def test_origin_and_token(self):
         h = {
